@@ -28,3 +28,5 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+Keep compost reading formulas and ESP32 response parsing in `src/lib/compost-metrics.ts`, with focused tests, so demo, manual, and device readings share the same rules.
