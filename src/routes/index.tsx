@@ -489,7 +489,7 @@ function Index() {
         return next;
       });
       setCommandError(
-        `The ${key === "pump" ? "water pump" : "shredder"} did not confirm the command. Is the device running?`,
+        `The ${key === "pump" ? "water pump" : key} did not confirm the command. Is the device running?`,
       );
     }, 6000);
   };
@@ -854,7 +854,7 @@ function Index() {
                   {source === "mqtt"
                     ? "Live from the device. Manual overrides return to auto after 30 s."
                     : source === "supabase"
-                      ? "Readings from Supabase. Pump and shredder commands go over MQTT."
+                      ? "Readings from Supabase. Pump, shredder and stirrer commands go over MQTT."
                       : "Actuator status"}
                 </p>
               </div>
@@ -884,21 +884,16 @@ function Index() {
                     on: deviceStatus?.shredder ?? row?.shredder ?? null,
                     note: deviceStatus?.shredderMode === "manual" ? "Manual override" : "Automatic",
                   },
-                  ...(row
-                    ? [
-                        {
-                          key: "stirrer" as const,
-                          label: "Stirrer",
-                          icon: Wind,
-                          on: row.stirrer,
-                          note: "Automatic",
-                        },
-                      ]
-                    : []),
+                  {
+                    key: "stirrer" as const,
+                    label: "Stirrer",
+                    icon: Wind,
+                    on: deviceStatus?.stirrer ?? row?.stirrer ?? null,
+                    note: deviceStatus?.stirrerMode === "manual" ? "Manual override" : "Automatic",
+                  },
                 ].map(({ key, label, icon: Icon, on, note }) => {
-                  const controllable = key === "pump" || key === "shredder";
-                  const waiting =
-                    (key === "pump" || key === "shredder") && pending[key] !== undefined;
+                  const controllable = key !== "fan";
+                  const waiting = key !== "fan" && pending[key] !== undefined;
                   return (
                     <div
                       key={key}
@@ -924,7 +919,12 @@ function Index() {
                         {controllable && (
                           <Switch
                             checked={pending[key as ActuatorKey] ?? on ?? false}
-                            disabled={!deviceStatus || waiting || !controlReady}
+                            disabled={
+                              !deviceStatus ||
+                              (key === "stirrer" && deviceStatus.stirrer === undefined) ||
+                              waiting ||
+                              !controlReady
+                            }
                             onCheckedChange={(checked) =>
                               handleActuator(key as ActuatorKey, checked)
                             }

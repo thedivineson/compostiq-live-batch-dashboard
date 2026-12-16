@@ -9,7 +9,7 @@ export const TIMELAPSE_TOTAL_DAYS = 30;
 export const TIMELAPSE_START_WEIGHT_KG = 10;
 
 export type SensorKey = "ds18b20" | "moisture" | "hx711";
-export type ActuatorKey = "pump" | "shredder";
+export type ActuatorKey = "pump" | "shredder" | "stirrer";
 export type DeviceMode = "timelapse" | "live";
 export type ActuatorMode = "auto" | "manual";
 
@@ -34,6 +34,8 @@ export interface DeviceStatus {
   fan: boolean | null;
   pump: boolean | null;
   shredder: boolean | null;
+  stirrer?: boolean | null;
+  stirrerMode?: ActuatorMode | null;
   pumpMode: ActuatorMode | null;
   shredderMode: ActuatorMode | null;
 }
@@ -144,6 +146,9 @@ export function parseStatus(payload: unknown): DeviceStatus {
     fan: bool(data["fan"]),
     pump: bool(data["pump"]),
     shredder: bool(data["shredder"]),
+    ...("stirrer" in data
+      ? { stirrer: bool(data["stirrer"]), stirrerMode: actuatorMode(data["stirrer_mode"]) }
+      : {}),
     pumpMode: actuatorMode(data["pump_mode"]),
     shredderMode: actuatorMode(data["shredder_mode"]),
   };
