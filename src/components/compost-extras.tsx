@@ -60,7 +60,7 @@ export function checkReading(r: CompostReading): Record<SensorId, string | undef
 }
 
 export function useSensorHealth(
-  source: "demo" | "manual" | "esp32" | "mqtt",
+  source: "supabase" | "manual" | "esp32" | "mqtt",
   connectionState: "idle" | "connected" | "offline",
 ) {
   const [snap, setSnap] = useState(() => {
@@ -102,7 +102,10 @@ export function useSensorHealth(
     const error = snap.errors[id];
     let status: SensorStatus = "online";
     if (source === "manual") status = "manual";
-    else if ((source === "esp32" || source === "mqtt") && connectionState !== "connected")
+    else if (
+      (source === "supabase" || source === "esp32" || source === "mqtt") &&
+      connectionState !== "connected"
+    )
       status = "offline";
     else if (error) status = "error";
     else if (lastSeen !== null && now - lastSeen > STALE_AFTER_MS) status = "offline";

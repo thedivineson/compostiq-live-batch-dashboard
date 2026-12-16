@@ -52,6 +52,7 @@ import {
   batchDates,
   useSensorHealth,
 } from "@/components/compost-extras";
+import { useCompostTelemetry, type TelemetryRow } from "@/hooks/use-compost-telemetry";
 import { useMqttFeed, type MqttConfig } from "@/hooks/use-mqtt-feed";
 import {
   DEFAULT_BROKER_URL,
@@ -64,6 +65,7 @@ import {
   type DeviceStatus,
   type DeviceTelemetry,
   type SensorKey,
+  mapDeviceStage,
 } from "@/lib/mqtt-feed";
 import {
   calculateCompostMetrics,
@@ -74,30 +76,24 @@ import {
   type CompostStage,
 } from "@/lib/compost-metrics";
 
-type FeedSource = "demo" | "manual" | "esp32" | "mqtt";
+type FeedSource = "supabase" | "manual" | "esp32" | "mqtt";
 type ConnectionState = "idle" | "connected" | "offline";
 type ChartField = "temperature" | "moisture" | "weight";
 type HistoryPoint = CompostReading & { time: string };
 
-const initialReading: CompostReading = { temperature: 49, moisture: 46, weight: 128 };
+const initialReading: CompostReading = { temperature: 0, moisture: 0, weight: 0 };
 
-// Demo batch details. Replace with real batch data when you have a backend.
-const BATCH = {
-  id: "Batch 024",
-  dayNumber: 18,
-  startWeightKg: 140,
-  wasteTypes: ["kitchen_scraps", "dry_leaves"],
+// Waste types are not stored in compost_telemetry, so they stay fixed here.
+const BATCH = { id: "B001", wasteTypes: ["kitchen_scraps", "dry_leaves"] };
+// Pump and shredder commands go over MQTT; the table has no column for them.
+const CONTROL_CONFIG: MqttConfig = {
+  url: DEFAULT_BROKER_URL,
+  base: "compostiq/B001",
+  username: "",
+  password: "",
 };
-
-const initialHistory: HistoryPoint[] = [
-  { time: "08:00", temperature: 44, moisture: 52, weight: 127.4 },
-  { time: "08:30", temperature: 45, moisture: 51, weight: 127.6 },
-  { time: "09:00", temperature: 46, moisture: 50, weight: 127.7 },
-  { time: "09:30", temperature: 47, moisture: 49, weight: 127.8 },
-  { time: "10:00", temperature: 48, moisture: 48, weight: 127.9 },
-  { time: "10:30", temperature: 49, moisture: 47, weight: 128 },
-  { time: "11:00", temperature: 49, moisture: 46, weight: 128 },
-];
+const STALE_MS = 30_000;
+const ignoreTelemetry = () => {};
 
 const lifecycleStages: { key: CompostStage; label: string; icon: LucideIcon }[] = [
   { key: "collection", label: "Waste collection", icon: Leaf },
@@ -235,10 +231,10 @@ export const Route = createFileRoute("/")({
 
 function Index() {
   const [reading, setReading] = useState(initialReading);
-  const [history, setHistory] = useState(initialHistory);
-  const [source, setSource] = useState<FeedSource>("demo");
+  const [history, setHistory] = useState<HistoryPoint[]>([]);
+  const [source, setSource] = useState<FeedSource>("supabase");
   const [connectionState, setConnectionState] = useState<ConnectionState>("idle");
-  const [lastReceived, setLastReceived] = useState("Just now");
+  const [lastReceived, setLastReceived] = useState("Waiting for data");
   const [connectionError, setConnectionError] = useState("");
   const [manualOpen, setManualOpen] = useState(false);
   const [esp32Open, setEsp32Open] = useState(false);
@@ -268,21 +264,35 @@ function Index() {
   const latestReading = useRef(reading);
   latestReading.current = reading;
 
+  const { rows, error: dbError } = useCompostTelemetry(BATCH.id, source === "supabase");
+  const row = source === "supabase" ? (rows.at(-1) ?? null) : null;
+  const noData = source === "supabase" && !row;
+
   const health = useSensorHealth(source, connectionState);
   const { onReading: onSensorReading } = health;
 
   const baseMetrics = useMemo(() => calculateCompostMetrics(reading), [reading]);
-  const metrics = useMemo(
-    () => applyDeviceContext(baseMetrics, source === "mqtt" ? device : null),
-    [baseMetrics, device, source],
-  );
+  const metrics = useMemo(() => {
+    const context = row
+      ? {
+          mode: row.mode === "timelapse" ? ("timelapse" as const) : ("live" as const),
+          day: row.compost_day,
+          stage: mapDeviceStage(row.stage),
+        }
+      : source === "mqtt"
+        ? device
+        : null;
+    return applyDeviceContext(baseMetrics, context);
+  }, [baseMetrics, device, row, source]);
   const alerts = useMemo(() => getCompostAlerts(reading, metrics.stage), [reading, metrics.stage]);
   const currentStageIndex = lifecycleStages.findIndex((stage) => stage.key === metrics.stage);
   const stageLabel = lifecycleStages[currentStageIndex]?.label ?? "Active decomposition";
   const isDeviceFeed = source === "esp32" || source === "mqtt";
   const feedLabel =
-    source === "demo"
-      ? "Demo feed"
+    source === "supabase"
+      ? connectionState === "connected"
+        ? "Supabase live"
+        : "Supabase stale"
       : source === "manual"
         ? "Manual readings"
         : source === "mqtt"
@@ -306,24 +316,43 @@ function Index() {
     ...(commandError
       ? [{ title: "Command not confirmed", detail: commandError, severity: "warning" as const }]
       : []),
-    ...health.sensorAlerts,
-    ...alerts,
+    ...(source === "supabase" && dbError
+      ? [{ title: "Could not read Supabase", detail: dbError, severity: "warning" as const }]
+      : []),
+    ...(row?.alert
+      ? [
+          {
+            title: "Device alert",
+            detail: "The controller flagged this batch.",
+            severity: "warning" as const,
+          },
+        ]
+      : []),
+    ...(noData ? [] : [...health.sensorAlerts, ...alerts]),
   ];
 
+  // Weight loss is measured from the oldest of the loaded readings.
   const startWeightKg =
-    source === "mqtt"
-      ? device?.mode === "live"
-        ? (firstWeight.current ?? reading.weight)
-        : TIMELAPSE_START_WEIGHT_KG
-      : BATCH.startWeightKg;
-  const weightLossPct = Math.max(0, ((startWeightKg - reading.weight) / startWeightKg) * 100);
+    source === "supabase"
+      ? rows[0]?.weight_g != null
+        ? rows[0].weight_g / 1000
+        : reading.weight
+      : source === "mqtt" && device?.mode === "timelapse"
+        ? TIMELAPSE_START_WEIGHT_KG
+        : (firstWeight.current ?? reading.weight);
+  const weightLossPct = Math.max(
+    0,
+    startWeightKg ? ((startWeightKg - reading.weight) / startWeightKg) * 100 : 0,
+  );
   const actionKey = deriveActionKey(reading, metrics.stage);
-  const dayNumber =
-    source === "mqtt" && device?.day != null ? Math.floor(device.day) : BATCH.dayNumber;
+  const rawDay = row ? row.compost_day : source === "mqtt" ? device?.day : null;
+  const dayNumber = Math.floor(rawDay ?? 0);
   const dayLabel =
-    source === "mqtt" && device?.mode === "timelapse"
-      ? `${dayNumber} of ${TIMELAPSE_TOTAL_DAYS} (timelapse)`
-      : String(dayNumber);
+    rawDay == null
+      ? "—"
+      : (row?.mode ?? device?.mode) === "timelapse"
+        ? `${dayNumber} of ${TIMELAPSE_TOTAL_DAYS} (timelapse)`
+        : String(dayNumber);
   const dates = batchDates(dayNumber, metrics.daysToHarvest);
 
   const recordReading = useCallback(
@@ -383,6 +412,36 @@ function Index() {
     sendCommand,
   } = useMqttFeed({ config: mqttConfig, onTelemetry: handleTelemetry, onStatus: handleStatus });
 
+  const control = useMqttFeed({
+    config: source === "supabase" ? CONTROL_CONFIG : null,
+    onTelemetry: ignoreTelemetry,
+    onStatus: handleStatus,
+  });
+  const controlReady =
+    source === "supabase"
+      ? control.brokerState === "connected" && deviceStatus?.online !== false
+      : connectionState === "connected";
+
+  // Show the newest Supabase row, and mark the feed stale if the device stops sending.
+  useEffect(() => {
+    if (source !== "supabase" || !rows.length) return;
+    const toReading = (x: TelemetryRow) => ({
+      temperature: Number(x.temperature ?? NaN),
+      moisture: Number(x.moisture ?? NaN),
+      weight: x.weight_g == null ? NaN : x.weight_g / 1000,
+    });
+    const last = rows[rows.length - 1]!;
+    const at = new Date(last.received_at ?? 0);
+    const fresh = Date.now() - at.getTime() < STALE_MS;
+    setReading(toReading(last));
+    setHistory(
+      rows.map((x) => ({ ...toReading(x), time: clockLabel(new Date(x.received_at ?? 0)) })),
+    );
+    setLastReceived(at.toLocaleString("en-IN"));
+    setConnectionState(fresh ? "connected" : "offline");
+    if (fresh) onSensorReading(toReading(last));
+  }, [rows, source, onSensorReading]);
+
   // Mirror the broker + device state into the shared connection state used by the UI.
   useEffect(() => {
     if (source !== "mqtt") return;
@@ -409,7 +468,7 @@ function Index() {
     } else if (brokerState === "offline") {
       setIsConnecting(false);
       leaveMqtt();
-      setSource("demo");
+      setSource("supabase");
       setConnectionState("idle");
       setConnectionError(mqttError || "Could not reach the broker. Check the address and login.");
     }
@@ -417,7 +476,7 @@ function Index() {
 
   const handleActuator = (key: ActuatorKey, on: boolean) => {
     setCommandError("");
-    if (!sendCommand(key, on)) {
+    if (!(source === "supabase" ? control.sendCommand : sendCommand)(key, on)) {
       setCommandError("Not connected to the broker, so the command was not sent.");
       return;
     }
@@ -434,28 +493,6 @@ function Index() {
       );
     }, 6000);
   };
-
-  useEffect(() => {
-    if (source !== "demo") return;
-
-    const interval = window.setInterval(() => {
-      const current = latestReading.current;
-      const next = {
-        temperature: Math.max(
-          35,
-          Math.min(60, Math.round((current.temperature + (Math.random() - 0.5) * 1.2) * 10) / 10),
-        ),
-        moisture: Math.max(
-          35,
-          Math.min(65, Math.round((current.moisture + (Math.random() - 0.5) * 1.4) * 10) / 10),
-        ),
-        weight: current.weight,
-      };
-      recordReading(next);
-    }, 5000);
-
-    return () => window.clearInterval(interval);
-  }, [recordReading, source]);
 
   useEffect(() => {
     if (source !== "esp32" || !endpoint) return;
@@ -560,9 +597,9 @@ function Index() {
     setMqttConfig({ url, base, username: mqttDraft.username.trim(), password: mqttDraft.password });
   };
 
-  const startDemoFeed = () => {
+  const useSupabaseFeed = () => {
     leaveMqtt();
-    setSource("demo");
+    setSource("supabase");
     setConnectionState("idle");
     setConnectionError("");
   };
@@ -589,7 +626,7 @@ function Index() {
               aria-live="polite"
             >
               <span
-                className={`size-1.5 rounded-full ${isDeviceFeed && connectionState !== "connected" ? "bg-destructive" : "bg-primary"}`}
+                className={`size-1.5 rounded-full ${(isDeviceFeed || source === "supabase") && connectionState !== "connected" ? "bg-destructive" : "bg-primary"}`}
               />
               {feedLabel}
             </Badge>
@@ -614,7 +651,7 @@ function Index() {
         <section className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <p className="text-sm font-medium text-muted-foreground">Demonstration batch</p>
+              <p className="text-sm font-medium text-muted-foreground">Live batch</p>
               <span className="text-muted-foreground" aria-hidden="true">
                 /
               </span>
@@ -635,10 +672,10 @@ function Index() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {source !== "demo" && (
-              <Button variant="ghost" size="sm" onClick={startDemoFeed}>
+            {source !== "supabase" && (
+              <Button variant="ghost" size="sm" onClick={useSupabaseFeed}>
                 <Activity aria-hidden="true" />
-                Use demo feed
+                Use Supabase feed
               </Button>
             )}
             <span className="text-xs text-muted-foreground">Last reading: {lastReceived}</span>
@@ -652,21 +689,21 @@ function Index() {
           <MetricTile
             icon={Thermometer}
             label="Temperature"
-            value={reading.temperature.toFixed(1)}
+            value={noData ? "—" : reading.temperature.toFixed(1)}
             unit="°C"
             detail="Active range · 35–60°C"
           />
           <MetricTile
             icon={Droplets}
             label="Moisture"
-            value={reading.moisture.toFixed(1)}
+            value={noData ? "—" : reading.moisture.toFixed(1)}
             unit="%"
             detail="Target · 40–65%"
           />
           <MetricTile
             icon={Weight}
             label="Batch weight"
-            value={reading.weight.toFixed(1)}
+            value={noData ? "—" : reading.weight.toFixed(1)}
             unit="kg"
             detail="Current load-cell reading"
           />
@@ -816,102 +853,93 @@ function Index() {
                 <p className="mt-1 text-sm text-muted-foreground">
                   {source === "mqtt"
                     ? "Live from the device. Manual overrides return to auto after 30 s."
-                    : source === "demo"
-                      ? "Demonstration controls"
+                    : source === "supabase"
+                      ? "Readings from Supabase. Pump and shredder commands go over MQTT."
                       : "Actuator status"}
                 </p>
               </div>
               <Activity className="size-4 text-primary" aria-hidden="true" />
             </div>
             <div className="mt-4 space-y-3">
-              {source === "mqtt"
-                ? (
-                    [
-                      {
-                        key: "fan" as const,
-                        label: "Aeration fan",
-                        icon: Fan,
-                        on: deviceStatus?.fan ?? device?.fan ?? null,
-                        note: "Automatic (turns on above 65°C)",
-                      },
-                      {
-                        key: "pump" as const,
-                        label: "Water pump",
-                        icon: Droplets,
-                        on: deviceStatus?.pump ?? null,
-                        note: deviceStatus?.pumpMode === "manual" ? "Manual override" : "Automatic",
-                      },
-                      {
-                        key: "shredder" as const,
-                        label: "Shredder",
-                        icon: Cog,
-                        on: deviceStatus?.shredder ?? null,
-                        note:
-                          deviceStatus?.shredderMode === "manual" ? "Manual override" : "Automatic",
-                      },
-                    ] as const
-                  ).map(({ key, label, icon: Icon, on, note }) => {
-                    const controllable = key !== "fan";
-                    const waiting = controllable && pending[key] !== undefined;
-                    return (
-                      <div
-                        key={key}
-                        className="flex items-center justify-between gap-3 rounded-md bg-muted/70 px-3 py-3"
-                      >
-                        <div className="min-w-0">
-                          <span className="flex items-center gap-2 text-sm font-medium">
-                            <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
-                            {label}
-                          </span>
-                          <p className="mt-0.5 pl-6 text-xs text-muted-foreground">
-                            {waiting
-                              ? "Waiting for the device…"
-                              : on === null
-                                ? "Waiting for status…"
-                                : note}
-                          </p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-3">
-                          <Badge variant={on ? "default" : "secondary"}>
-                            {on === null ? "—" : on ? "ON" : "OFF"}
-                          </Badge>
-                          {controllable && (
-                            <Switch
-                              checked={pending[key] ?? on ?? false}
-                              disabled={on === null || waiting || connectionState !== "connected"}
-                              onCheckedChange={(checked) => handleActuator(key, checked)}
-                              aria-label={`Turn the ${label.toLowerCase()} on or off`}
-                            />
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
-                : [
-                    {
-                      label: "Shredder",
-                      on: source === "demo" && reading.temperature > 58,
-                      icon: Cog,
-                    },
-                    {
-                      label: "Water pump",
-                      on: source === "demo" && reading.moisture < 40,
-                      icon: Droplets,
-                    },
-                  ].map(({ label, on, icon: Icon }) => (
+              {source === "mqtt" || source === "supabase" ? (
+                [
+                  {
+                    key: "fan" as const,
+                    label: "Aeration fan",
+                    icon: Fan,
+                    on: row ? row.fan : (deviceStatus?.fan ?? device?.fan ?? null),
+                    note: "Automatic (turns on above 65°C)",
+                  },
+                  {
+                    key: "pump" as const,
+                    label: "Water pump",
+                    icon: Droplets,
+                    on: deviceStatus?.pump ?? null,
+                    note: deviceStatus?.pumpMode === "manual" ? "Manual override" : "Automatic",
+                  },
+                  {
+                    key: "shredder" as const,
+                    label: "Shredder",
+                    icon: Cog,
+                    on: deviceStatus?.shredder ?? row?.shredder ?? null,
+                    note: deviceStatus?.shredderMode === "manual" ? "Manual override" : "Automatic",
+                  },
+                  ...(row
+                    ? [
+                        {
+                          key: "stirrer" as const,
+                          label: "Stirrer",
+                          icon: Wind,
+                          on: row.stirrer,
+                          note: "Automatic",
+                        },
+                      ]
+                    : []),
+                ].map(({ key, label, icon: Icon, on, note }) => {
+                  const controllable = key === "pump" || key === "shredder";
+                  const waiting =
+                    (key === "pump" || key === "shredder") && pending[key] !== undefined;
+                  return (
                     <div
-                      key={label}
+                      key={key}
                       className="flex items-center justify-between gap-3 rounded-md bg-muted/70 px-3 py-3"
                     >
-                      <span className="flex items-center gap-2 text-sm font-medium">
-                        <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
-                        {label}
-                      </span>
-                      <Badge variant={on ? "default" : "secondary"}>
-                        {source === "demo" ? (on ? "ON" : "OFF") : "Not reported"}
-                      </Badge>
+                      <div className="min-w-0">
+                        <span className="flex items-center gap-2 text-sm font-medium">
+                          <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
+                          {label}
+                        </span>
+                        <p className="mt-0.5 pl-6 text-xs text-muted-foreground">
+                          {waiting
+                            ? "Waiting for the device…"
+                            : on === null
+                              ? "Waiting for status…"
+                              : note}
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-3">
+                        <Badge variant={on ? "default" : "secondary"}>
+                          {on === null ? "—" : on ? "ON" : "OFF"}
+                        </Badge>
+                        {controllable && (
+                          <Switch
+                            checked={pending[key as ActuatorKey] ?? on ?? false}
+                            disabled={!deviceStatus || waiting || !controlReady}
+                            onCheckedChange={(checked) =>
+                              handleActuator(key as ActuatorKey, checked)
+                            }
+                            aria-label={`Turn the ${label.toLowerCase()} on or off`}
+                          />
+                        )}
+                      </div>
                     </div>
-                  ))}
+                  );
+                })
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  Actuator status is not reported by this feed.
+                </p>
+              )}
             </div>
             <div className="mt-4 grid grid-cols-2 gap-3 border-t border-border pt-4">
               <div>
@@ -919,9 +947,7 @@ function Index() {
                 <p className="mt-1 text-sm font-medium">
                   {source === "mqtt"
                     ? formatSeconds(device?.cycle.lastS ?? null, "ago")
-                    : source === "demo"
-                      ? "42 min ago"
-                      : "Not reported"}
+                    : "Not reported"}
                 </p>
               </div>
               <div>
@@ -929,9 +955,7 @@ function Index() {
                 <p className="mt-1 text-sm font-medium">
                   {source === "mqtt"
                     ? formatSeconds(device?.cycle.nextS ?? null, "in")
-                    : source === "demo"
-                      ? "In 18 min"
-                      : "Not reported"}
+                    : "Not reported"}
                 </p>
               </div>
             </div>
@@ -954,13 +978,13 @@ function Index() {
                   ? "ESP32 readings"
                   : source === "manual"
                     ? "Manual snapshot"
-                    : "Demo history"}
+                    : "Supabase history"}
             </span>
           </div>
           <div className="grid gap-3 md:grid-cols-3">
             <TrendCard
               title="Temperature"
-              value={reading.temperature.toFixed(1)}
+              value={noData ? "—" : reading.temperature.toFixed(1)}
               unit="°C"
               field="temperature"
               stroke="var(--chart-1)"
@@ -968,7 +992,7 @@ function Index() {
             />
             <TrendCard
               title="Moisture"
-              value={reading.moisture.toFixed(1)}
+              value={noData ? "—" : reading.moisture.toFixed(1)}
               unit="%"
               field="moisture"
               stroke="var(--chart-2)"
@@ -976,7 +1000,7 @@ function Index() {
             />
             <TrendCard
               title="Batch weight"
-              value={reading.weight.toFixed(1)}
+              value={noData ? "—" : reading.weight.toFixed(1)}
               unit="kg"
               field="weight"
               stroke="var(--chart-3)"
@@ -1050,8 +1074,8 @@ function Index() {
         </section>
 
         <p className="mt-6 text-center text-xs text-muted-foreground">
-          {source === "demo"
-            ? "Demo readings are simulated and update periodically."
+          {source === "supabase"
+            ? "Reading batch B001 from Supabase every 5 seconds."
             : source === "manual"
               ? "Showing the readings entered for this batch."
               : source === "mqtt"
