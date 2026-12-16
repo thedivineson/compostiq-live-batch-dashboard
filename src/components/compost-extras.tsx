@@ -60,7 +60,7 @@ export function checkReading(r: CompostReading): Record<SensorId, string | undef
 }
 
 export function useSensorHealth(
-  source: "demo" | "manual" | "esp32",
+  source: "demo" | "manual" | "esp32" | "mqtt",
   connectionState: "idle" | "connected" | "offline",
 ) {
   const [snap, setSnap] = useState(() => {
@@ -77,26 +77,33 @@ export function useSensorHealth(
     return () => window.clearInterval(id);
   }, []);
 
-  /** Call from recordReading(). A sensor's "last seen" only moves if its value is valid. */
-  const onReading = useCallback((reading: CompostReading) => {
-    const errors = checkReading(reading);
-    const t = Date.now();
-    setSnap((prev) => ({
-      errors,
-      seen: {
-        ds18b20: errors.ds18b20 ? prev.seen.ds18b20 : t,
-        moisture: errors.moisture ? prev.seen.moisture : t,
-        hx711: errors.hx711 ? prev.seen.hx711 : t,
-      },
-    }));
-  }, []);
+  /**
+   * Call from recordReading(). A sensor's "last seen" only moves if its value is valid.
+   * `deviceErrors` carries faults the device reported itself (for example a disconnected probe).
+   */
+  const onReading = useCallback(
+    (reading: CompostReading, deviceErrors?: Partial<Record<SensorId, string>>) => {
+      const errors = { ...checkReading(reading), ...deviceErrors };
+      const t = Date.now();
+      setSnap((prev) => ({
+        errors,
+        seen: {
+          ds18b20: errors.ds18b20 ? prev.seen.ds18b20 : t,
+          moisture: errors.moisture ? prev.seen.moisture : t,
+          hx711: errors.hx711 ? prev.seen.hx711 : t,
+        },
+      }));
+    },
+    [],
+  );
 
   const sensors: SensorRow[] = (Object.keys(SENSOR_META) as SensorId[]).map((id) => {
     const lastSeen = snap.seen[id];
     const error = snap.errors[id];
     let status: SensorStatus = "online";
     if (source === "manual") status = "manual";
-    else if (source === "esp32" && connectionState !== "connected") status = "offline";
+    else if ((source === "esp32" || source === "mqtt") && connectionState !== "connected")
+      status = "offline";
     else if (error) status = "error";
     else if (lastSeen !== null && now - lastSeen > STALE_AFTER_MS) status = "offline";
     return { id, ...SENSOR_META[id], status, lastSeen, error };

@@ -6,7 +6,9 @@ import {
   Check,
   CheckCircle2,
   Clock3,
+  Cog,
   Droplets,
+  Fan,
   Flame,
   Gauge,
   Leaf,
@@ -42,6 +44,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
+import { Switch } from "@/components/ui/switch";
 import {
   ExplanationPanel,
   SensorHealthCard,
@@ -49,6 +52,19 @@ import {
   batchDates,
   useSensorHealth,
 } from "@/components/compost-extras";
+import { useMqttFeed, type MqttConfig } from "@/hooks/use-mqtt-feed";
+import {
+  DEFAULT_BROKER_URL,
+  DEFAULT_TOPIC_BASE,
+  TIMELAPSE_START_WEIGHT_KG,
+  TIMELAPSE_TOTAL_DAYS,
+  applyDeviceContext,
+  formatSeconds,
+  type ActuatorKey,
+  type DeviceStatus,
+  type DeviceTelemetry,
+  type SensorKey,
+} from "@/lib/mqtt-feed";
 import {
   calculateCompostMetrics,
   estimateCompostYield,
@@ -58,7 +74,7 @@ import {
   type CompostStage,
 } from "@/lib/compost-metrics";
 
-type FeedSource = "demo" | "manual" | "esp32";
+type FeedSource = "demo" | "manual" | "esp32" | "mqtt";
 type ConnectionState = "idle" | "connected" | "offline";
 type ChartField = "temperature" | "moisture" | "weight";
 type HistoryPoint = CompostReading & { time: string };
@@ -234,49 +250,190 @@ function Index() {
   });
   const [endpointDraft, setEndpointDraft] = useState("");
   const [endpoint, setEndpoint] = useState("");
+  const [connectMode, setConnectMode] = useState<"mqtt" | "http">("mqtt");
+  const [mqttDraft, setMqttDraft] = useState({
+    url: DEFAULT_BROKER_URL,
+    base: DEFAULT_TOPIC_BASE,
+    username: "",
+    password: "",
+  });
+  const [mqttConfig, setMqttConfig] = useState<MqttConfig | null>(null);
+  const [device, setDevice] = useState<DeviceTelemetry | null>(null);
+  const [deviceStatus, setDeviceStatus] = useState<DeviceStatus | null>(null);
+  const [pending, setPending] = useState<Partial<Record<ActuatorKey, boolean>>>({});
+  const [commandError, setCommandError] = useState("");
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
+  const firstWeight = useRef<number | null>(null);
   const latestReading = useRef(reading);
   latestReading.current = reading;
 
   const health = useSensorHealth(source, connectionState);
   const { onReading: onSensorReading } = health;
 
-  const metrics = useMemo(() => calculateCompostMetrics(reading), [reading]);
+  const baseMetrics = useMemo(() => calculateCompostMetrics(reading), [reading]);
+  const metrics = useMemo(
+    () => applyDeviceContext(baseMetrics, source === "mqtt" ? device : null),
+    [baseMetrics, device, source],
+  );
   const alerts = useMemo(() => getCompostAlerts(reading, metrics.stage), [reading, metrics.stage]);
   const currentStageIndex = lifecycleStages.findIndex((stage) => stage.key === metrics.stage);
   const stageLabel = lifecycleStages[currentStageIndex]?.label ?? "Active decomposition";
+  const isDeviceFeed = source === "esp32" || source === "mqtt";
   const feedLabel =
     source === "demo"
       ? "Demo feed"
       : source === "manual"
         ? "Manual readings"
-        : connectionState === "connected"
-          ? "ESP32 live"
-          : "ESP32 offline";
+        : source === "mqtt"
+          ? connectionState === "connected"
+            ? "MQTT live"
+            : "MQTT offline"
+          : connectionState === "connected"
+            ? "ESP32 live"
+            : "ESP32 offline";
 
   const displayedAlerts = [
     ...(connectionError
-      ? [{ title: "ESP32 connection issue", detail: connectionError, severity: "warning" as const }]
+      ? [
+          {
+            title: source === "mqtt" ? "MQTT connection issue" : "ESP32 connection issue",
+            detail: connectionError,
+            severity: "warning" as const,
+          },
+        ]
+      : []),
+    ...(commandError
+      ? [{ title: "Command not confirmed", detail: commandError, severity: "warning" as const }]
       : []),
     ...health.sensorAlerts,
     ...alerts,
   ];
 
-  const weightLossPct = Math.max(
-    0,
-    ((BATCH.startWeightKg - reading.weight) / BATCH.startWeightKg) * 100,
-  );
+  const startWeightKg =
+    source === "mqtt"
+      ? device?.mode === "live"
+        ? (firstWeight.current ?? reading.weight)
+        : TIMELAPSE_START_WEIGHT_KG
+      : BATCH.startWeightKg;
+  const weightLossPct = Math.max(0, ((startWeightKg - reading.weight) / startWeightKg) * 100);
   const actionKey = deriveActionKey(reading, metrics.stage);
-  const dates = batchDates(BATCH.dayNumber, metrics.daysToHarvest);
+  const dayNumber =
+    source === "mqtt" && device?.day != null ? Math.floor(device.day) : BATCH.dayNumber;
+  const dayLabel =
+    source === "mqtt" && device?.mode === "timelapse"
+      ? `${dayNumber} of ${TIMELAPSE_TOTAL_DAYS} (timelapse)`
+      : String(dayNumber);
+  const dates = batchDates(dayNumber, metrics.daysToHarvest);
 
   const recordReading = useCallback(
-    (next: CompostReading) => {
+    (next: CompostReading, deviceErrors?: Partial<Record<SensorKey, string>>) => {
       setReading(next);
       setLastReceived("Just now");
       setHistory((current) => [...current.slice(-10), { ...next, time: clockLabel(new Date()) }]);
-      onSensorReading(next);
+      onSensorReading(next, deviceErrors);
     },
     [onSensorReading],
   );
+
+  const leaveMqtt = useCallback(() => {
+    setMqttConfig(null);
+    setDevice(null);
+    setDeviceStatus(null);
+    setPending({});
+    setCommandError("");
+  }, []);
+
+  const handleTelemetry = useCallback(
+    (telemetry: DeviceTelemetry) => {
+      const current = latestReading.current;
+      const next: CompostReading = {
+        temperature: telemetry.reading.temperature ?? current.temperature,
+        moisture: telemetry.reading.moisture ?? current.moisture,
+        weight: telemetry.reading.weight ?? current.weight,
+      };
+      if (telemetry.reading.weight !== undefined && firstWeight.current === null) {
+        firstWeight.current = telemetry.reading.weight;
+      }
+      setDevice(telemetry);
+      recordReading(next, telemetry.sensorErrors);
+    },
+    [recordReading],
+  );
+
+  const handleStatus = useCallback((status: DeviceStatus) => {
+    setDeviceStatus(status);
+    const waiting = pendingRef.current;
+    const confirmed = (Object.keys(waiting) as ActuatorKey[]).filter(
+      (key) => status[key] === waiting[key],
+    );
+    if (confirmed.length > 0) {
+      setPending((current) => {
+        const next = { ...current };
+        for (const key of confirmed) delete next[key];
+        return next;
+      });
+      setCommandError("");
+    }
+  }, []);
+
+  const {
+    brokerState,
+    error: mqttError,
+    sendCommand,
+  } = useMqttFeed({ config: mqttConfig, onTelemetry: handleTelemetry, onStatus: handleStatus });
+
+  // Mirror the broker + device state into the shared connection state used by the UI.
+  useEffect(() => {
+    if (source !== "mqtt") return;
+    if (brokerState === "connected") {
+      if (deviceStatus?.online === false) {
+        setConnectionState("offline");
+        setConnectionError("The device reported that it went offline.");
+      } else {
+        setConnectionState("connected");
+        setConnectionError("");
+      }
+    } else if (brokerState === "offline") {
+      setConnectionState("offline");
+      setConnectionError(mqttError || "Lost the connection to the broker. Retrying…");
+    }
+  }, [brokerState, deviceStatus, mqttError, source]);
+
+  // Close the dialog on success, or stop and report if the first attempt fails.
+  useEffect(() => {
+    if (!isConnecting || source !== "mqtt") return;
+    if (brokerState === "connected") {
+      setIsConnecting(false);
+      setEsp32Open(false);
+    } else if (brokerState === "offline") {
+      setIsConnecting(false);
+      leaveMqtt();
+      setSource("demo");
+      setConnectionState("idle");
+      setConnectionError(mqttError || "Could not reach the broker. Check the address and login.");
+    }
+  }, [brokerState, isConnecting, leaveMqtt, mqttError, source]);
+
+  const handleActuator = (key: ActuatorKey, on: boolean) => {
+    setCommandError("");
+    if (!sendCommand(key, on)) {
+      setCommandError("Not connected to the broker, so the command was not sent.");
+      return;
+    }
+    setPending((current) => ({ ...current, [key]: on }));
+    window.setTimeout(() => {
+      if (pendingRef.current[key] === undefined) return;
+      setPending((current) => {
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      setCommandError(
+        `The ${key === "pump" ? "water pump" : "shredder"} did not confirm the command. Is the device running?`,
+      );
+    }, 6000);
+  };
 
   useEffect(() => {
     if (source !== "demo") return;
@@ -332,6 +489,7 @@ function Index() {
     };
     if (!Object.values(next).every((value) => Number.isFinite(value))) return;
 
+    leaveMqtt();
     setSource("manual");
     setConnectionError("");
     setConnectionState("idle");
@@ -357,6 +515,7 @@ function Index() {
       setEndpoint(address.toString());
       setConnectionState("connected");
       setConnectionError("");
+      leaveMqtt();
       setSource("esp32");
       recordReading(next);
       setEsp32Open(false);
@@ -370,7 +529,39 @@ function Index() {
     }
   };
 
+  const handleMqttSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setConnectionError("");
+    const url = mqttDraft.url.trim();
+    const base = mqttDraft.base.trim().replace(/\/+$/, "");
+
+    if (!/^wss?:\/\//i.test(url)) {
+      setConnectionError("Use a WebSocket address that starts with wss:// (or ws://).");
+      return;
+    }
+    if (window.location.protocol === "https:" && /^ws:\/\//i.test(url)) {
+      setConnectionError("This page uses HTTPS, so the broker address must start with wss://.");
+      return;
+    }
+    if (!base) {
+      setConnectionError("Enter the topic base the device publishes under.");
+      return;
+    }
+
+    firstWeight.current = null;
+    setHistory([]);
+    setDevice(null);
+    setDeviceStatus(null);
+    setPending({});
+    setCommandError("");
+    setConnectionState("idle");
+    setIsConnecting(true);
+    setSource("mqtt");
+    setMqttConfig({ url, base, username: mqttDraft.username.trim(), password: mqttDraft.password });
+  };
+
   const startDemoFeed = () => {
+    leaveMqtt();
     setSource("demo");
     setConnectionState("idle");
     setConnectionError("");
@@ -398,7 +589,7 @@ function Index() {
               aria-live="polite"
             >
               <span
-                className={`size-1.5 rounded-full ${source === "esp32" && connectionState !== "connected" ? "bg-destructive" : "bg-primary"}`}
+                className={`size-1.5 rounded-full ${isDeviceFeed && connectionState !== "connected" ? "bg-destructive" : "bg-primary"}`}
               />
               {feedLabel}
             </Badge>
@@ -412,7 +603,7 @@ function Index() {
             </Button>
             <Button size="sm" onClick={() => setEsp32Open(true)}>
               <Cable aria-hidden="true" />
-              <span className="hidden sm:inline">Connect ESP32</span>
+              <span className="hidden sm:inline">Connect device</span>
               <span className="sm:hidden">Connect</span>
             </Button>
           </div>
@@ -433,7 +624,7 @@ function Index() {
               Your compost, at a glance.
             </h1>
             <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
-              Day {BATCH.dayNumber} <span className="px-1">·</span> {stageLabel}
+              Day {dayLabel} <span className="px-1">·</span> {stageLabel}
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2">
               <WasteTypeChips types={BATCH.wasteTypes} />
@@ -570,9 +761,9 @@ function Index() {
               <Clock3 className="size-5 text-soil" aria-hidden="true" />
             </div>
             <p className="mt-4 text-xs leading-5 text-muted-foreground">
-              The maturity score shows how far along the batch is. It is not the model&apos;s
-              confidence. It compares temperature with 45°C and moisture with 55%, and harvest
-              timing is an estimate.
+              {source === "mqtt" && device?.mode === "timelapse"
+                ? `In the timelapse simulation the score is the share of the ${TIMELAPSE_TOTAL_DAYS}-day cycle completed. It is not the model's confidence.`
+                : "The maturity score shows how far along the batch is. It is not the model's confidence. It compares temperature with 45°C and moisture with 55%, and harvest timing is an estimate."}
             </p>
           </div>
         </section>
@@ -623,45 +814,124 @@ function Index() {
               <div>
                 <h2 className="text-base font-semibold">Automation status</h2>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  {source === "demo" ? "Demonstration controls" : "Actuator status"}
+                  {source === "mqtt"
+                    ? "Live from the device. Manual overrides return to auto after 30 s."
+                    : source === "demo"
+                      ? "Demonstration controls"
+                      : "Actuator status"}
                 </p>
               </div>
               <Activity className="size-4 text-primary" aria-hidden="true" />
             </div>
             <div className="mt-4 space-y-3">
-              {[
-                { label: "Stirrer", on: source === "demo" && reading.temperature > 58, icon: Wind },
-                {
-                  label: "Water pump",
-                  on: source === "demo" && reading.moisture < 40,
-                  icon: Droplets,
-                },
-              ].map(({ label, on, icon: Icon }) => (
-                <div
-                  key={label}
-                  className="flex items-center justify-between gap-3 rounded-md bg-muted/70 px-3 py-3"
-                >
-                  <span className="flex items-center gap-2 text-sm font-medium">
-                    <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
-                    {label}
-                  </span>
-                  <Badge variant={on ? "default" : "secondary"}>
-                    {source === "demo" ? (on ? "ON" : "OFF") : "Not reported"}
-                  </Badge>
-                </div>
-              ))}
+              {source === "mqtt"
+                ? (
+                    [
+                      {
+                        key: "fan" as const,
+                        label: "Aeration fan",
+                        icon: Fan,
+                        on: deviceStatus?.fan ?? device?.fan ?? null,
+                        note: "Automatic (turns on above 65°C)",
+                      },
+                      {
+                        key: "pump" as const,
+                        label: "Water pump",
+                        icon: Droplets,
+                        on: deviceStatus?.pump ?? null,
+                        note: deviceStatus?.pumpMode === "manual" ? "Manual override" : "Automatic",
+                      },
+                      {
+                        key: "shredder" as const,
+                        label: "Shredder",
+                        icon: Cog,
+                        on: deviceStatus?.shredder ?? null,
+                        note:
+                          deviceStatus?.shredderMode === "manual" ? "Manual override" : "Automatic",
+                      },
+                    ] as const
+                  ).map(({ key, label, icon: Icon, on, note }) => {
+                    const controllable = key !== "fan";
+                    const waiting = controllable && pending[key] !== undefined;
+                    return (
+                      <div
+                        key={key}
+                        className="flex items-center justify-between gap-3 rounded-md bg-muted/70 px-3 py-3"
+                      >
+                        <div className="min-w-0">
+                          <span className="flex items-center gap-2 text-sm font-medium">
+                            <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
+                            {label}
+                          </span>
+                          <p className="mt-0.5 pl-6 text-xs text-muted-foreground">
+                            {waiting
+                              ? "Waiting for the device…"
+                              : on === null
+                                ? "Waiting for status…"
+                                : note}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-3">
+                          <Badge variant={on ? "default" : "secondary"}>
+                            {on === null ? "—" : on ? "ON" : "OFF"}
+                          </Badge>
+                          {controllable && (
+                            <Switch
+                              checked={pending[key] ?? on ?? false}
+                              disabled={on === null || waiting || connectionState !== "connected"}
+                              onCheckedChange={(checked) => handleActuator(key, checked)}
+                              aria-label={`Turn the ${label.toLowerCase()} on or off`}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                : [
+                    {
+                      label: "Shredder",
+                      on: source === "demo" && reading.temperature > 58,
+                      icon: Cog,
+                    },
+                    {
+                      label: "Water pump",
+                      on: source === "demo" && reading.moisture < 40,
+                      icon: Droplets,
+                    },
+                  ].map(({ label, on, icon: Icon }) => (
+                    <div
+                      key={label}
+                      className="flex items-center justify-between gap-3 rounded-md bg-muted/70 px-3 py-3"
+                    >
+                      <span className="flex items-center gap-2 text-sm font-medium">
+                        <Icon className="size-4 text-muted-foreground" aria-hidden="true" />
+                        {label}
+                      </span>
+                      <Badge variant={on ? "default" : "secondary"}>
+                        {source === "demo" ? (on ? "ON" : "OFF") : "Not reported"}
+                      </Badge>
+                    </div>
+                  ))}
             </div>
             <div className="mt-4 grid grid-cols-2 gap-3 border-t border-border pt-4">
               <div>
-                <p className="text-xs text-muted-foreground">Last stirring cycle</p>
+                <p className="text-xs text-muted-foreground">Last shredder cycle</p>
                 <p className="mt-1 text-sm font-medium">
-                  {source === "demo" ? "42 min ago" : "Not reported"}
+                  {source === "mqtt"
+                    ? formatSeconds(device?.cycle.lastS ?? null, "ago")
+                    : source === "demo"
+                      ? "42 min ago"
+                      : "Not reported"}
                 </p>
               </div>
               <div>
                 <p className="text-xs text-muted-foreground">Next operation</p>
                 <p className="mt-1 text-sm font-medium">
-                  {source === "demo" ? "In 18 min" : "Not reported"}
+                  {source === "mqtt"
+                    ? formatSeconds(device?.cycle.nextS ?? null, "in")
+                    : source === "demo"
+                      ? "In 18 min"
+                      : "Not reported"}
                 </p>
               </div>
             </div>
@@ -678,11 +948,13 @@ function Index() {
             </div>
             <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <Radio className="size-3.5 text-primary" aria-hidden="true" />
-              {source === "esp32" && connectionState === "connected"
-                ? "ESP32 readings"
-                : source === "manual"
-                  ? "Manual snapshot"
-                  : "Demo history"}
+              {source === "mqtt" && connectionState === "connected"
+                ? "MQTT readings"
+                : source === "esp32" && connectionState === "connected"
+                  ? "ESP32 readings"
+                  : source === "manual"
+                    ? "Manual snapshot"
+                    : "Demo history"}
             </span>
           </div>
           <div className="grid gap-3 md:grid-cols-3">
@@ -782,7 +1054,9 @@ function Index() {
             ? "Demo readings are simulated and update periodically."
             : source === "manual"
               ? "Showing the readings entered for this batch."
-              : `Reading from ${endpoint}`}
+              : source === "mqtt"
+                ? `Reading from ${mqttConfig?.url ?? "the broker"} · ${mqttConfig?.base ?? ""}`
+                : `Reading from ${endpoint}`}
         </p>
       </div>
 
@@ -853,46 +1127,145 @@ function Index() {
       <Dialog open={esp32Open} onOpenChange={setEsp32Open}>
         <DialogContent className="sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>Connect ESP32</DialogTitle>
+            <DialogTitle>Connect device</DialogTitle>
             <DialogDescription>
-              Use the address that returns the current sensor readings.
+              {connectMode === "mqtt"
+                ? "Read live data from the broker your ESP32 publishes to."
+                : "Use the address that returns the current sensor readings."}
             </DialogDescription>
           </DialogHeader>
-          <form onSubmit={handleEsp32Submit} className="space-y-5">
-            <div className="space-y-2">
-              <Label htmlFor="esp32-endpoint">ESP32 address</Label>
-              <Input
-                id="esp32-endpoint"
-                type="url"
-                inputMode="url"
-                placeholder="http://192.168.1.42/status"
-                required
-                value={endpointDraft}
-                onChange={(event) => setEndpointDraft(event.target.value)}
-              />
-            </div>
-            {connectionError && (
-              <p
-                role="alert"
-                className="rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
-              >
-                {connectionError}
+          <div className="flex gap-2" role="group" aria-label="Connection type">
+            <Button
+              type="button"
+              size="sm"
+              variant={connectMode === "mqtt" ? "default" : "outline"}
+              onClick={() => {
+                setConnectMode("mqtt");
+                setConnectionError("");
+              }}
+            >
+              MQTT (HiveMQ)
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={connectMode === "http" ? "default" : "outline"}
+              onClick={() => {
+                setConnectMode("http");
+                setConnectionError("");
+              }}
+            >
+              HTTP address
+            </Button>
+          </div>
+          {connectMode === "mqtt" ? (
+            <form onSubmit={handleMqttSubmit} className="space-y-4">
+              <div className="space-y-2">
+                <Label htmlFor="mqtt-url">Broker address (WebSocket)</Label>
+                <Input
+                  id="mqtt-url"
+                  required
+                  value={mqttDraft.url}
+                  onChange={(event) => setMqttDraft((d) => ({ ...d, url: event.target.value }))}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="mqtt-base">Topic base</Label>
+                <Input
+                  id="mqtt-base"
+                  required
+                  value={mqttDraft.base}
+                  onChange={(event) => setMqttDraft((d) => ({ ...d, base: event.target.value }))}
+                />
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="mqtt-user">Username (optional)</Label>
+                  <Input
+                    id="mqtt-user"
+                    autoComplete="off"
+                    value={mqttDraft.username}
+                    onChange={(event) =>
+                      setMqttDraft((d) => ({ ...d, username: event.target.value }))
+                    }
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="mqtt-pass">Password (optional)</Label>
+                  <Input
+                    id="mqtt-pass"
+                    type="password"
+                    autoComplete="off"
+                    value={mqttDraft.password}
+                    onChange={(event) =>
+                      setMqttDraft((d) => ({ ...d, password: event.target.value }))
+                    }
+                  />
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                The public broker needs no login. Anything you type here stays in this browser tab
+                and is never saved.
               </p>
-            )}
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEsp32Open(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={isConnecting}>
-                {isConnecting ? (
-                  <LoaderCircle className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <Cable aria-hidden="true" />
-                )}
-                {isConnecting ? "Connecting…" : "Connect"}
-              </Button>
-            </DialogFooter>
-          </form>
+              {connectionError && (
+                <p
+                  role="alert"
+                  className="rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+                >
+                  {connectionError}
+                </p>
+              )}
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setEsp32Open(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={isConnecting}>
+                  {isConnecting ? (
+                    <LoaderCircle className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Cable aria-hidden="true" />
+                  )}
+                  {isConnecting ? "Connecting…" : "Connect"}
+                </Button>
+              </DialogFooter>
+            </form>
+          ) : (
+            <form onSubmit={handleEsp32Submit} className="space-y-5">
+              <div className="space-y-2">
+                <Label htmlFor="esp32-endpoint">ESP32 address</Label>
+                <Input
+                  id="esp32-endpoint"
+                  type="url"
+                  inputMode="url"
+                  placeholder="http://192.168.1.42/status"
+                  required
+                  value={endpointDraft}
+                  onChange={(event) => setEndpointDraft(event.target.value)}
+                />
+              </div>
+              {connectionError && (
+                <p
+                  role="alert"
+                  className="rounded-md border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+                >
+                  {connectionError}
+                </p>
+              )}
+              <DialogFooter>
+                <Button type="button" variant="outline" onClick={() => setEsp32Open(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" disabled={isConnecting}>
+                  {isConnecting ? (
+                    <LoaderCircle className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Cable aria-hidden="true" />
+                  )}
+                  {isConnecting ? "Connecting…" : "Connect"}
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
         </DialogContent>
       </Dialog>
     </main>
