@@ -13,6 +13,7 @@ import {
   Gauge,
   Leaf,
   LoaderCircle,
+  LogOut,
   Radio,
   Sprout,
   Thermometer,
@@ -45,6 +46,11 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { AuthScreen } from "@/components/auth-screen";
+import { BatchTracker } from "@/components/batch-tracker";
+import { MarketplaceView } from "@/components/marketplace-view";
+import { useAuth } from "@/hooks/use-auth";
+import { ROLE_LABEL, type AppRole } from "@/lib/batches";
 import {
   ExplanationPanel,
   SensorHealthCard,
@@ -229,7 +235,33 @@ export const Route = createFileRoute("/")({
   component: Index,
 });
 
+/** Gate: sign-in first, then buyers get the marketplace and staff get the dashboard. */
 function Index() {
+  const auth = useAuth();
+
+  if (auth.loading) {
+    return (
+      <main className="grid min-h-screen place-items-center bg-background text-sm text-muted-foreground">
+        Loading…
+      </main>
+    );
+  }
+  if (!auth.session) return <AuthScreen />;
+  if (auth.role === "buyer") {
+    return <MarketplaceView email={auth.email} onSignOut={() => void auth.signOut()} />;
+  }
+  return <Dashboard role={auth.role} email={auth.email} onSignOut={() => void auth.signOut()} />;
+}
+
+function Dashboard({
+  role,
+  email,
+  onSignOut,
+}: {
+  role: AppRole;
+  email: string;
+  onSignOut: () => void;
+}) {
   const [reading, setReading] = useState(initialReading);
   const [history, setHistory] = useState<HistoryPoint[]>([]);
   const [source, setSource] = useState<FeedSource>("supabase");
@@ -620,6 +652,9 @@ function Index() {
             </div>
           </div>
           <div className="flex items-center gap-2 sm:gap-3">
+            <Badge variant="outline" className="hidden font-medium sm:inline-flex" title={email}>
+              {ROLE_LABEL[role]}
+            </Badge>
             <Badge
               variant="secondary"
               className="gap-1.5 px-2.5 py-1 text-xs font-medium"
@@ -642,6 +677,10 @@ function Index() {
               <Cable aria-hidden="true" />
               <span className="hidden sm:inline">Connect device</span>
               <span className="sm:hidden">Connect</span>
+            </Button>
+            <Button variant="ghost" size="sm" onClick={onSignOut} aria-label="Sign out">
+              <LogOut aria-hidden="true" />
+              <span className="hidden lg:inline">Sign out</span>
             </Button>
           </div>
         </div>
@@ -961,6 +1000,8 @@ function Index() {
             </div>
           </div>
         </section>
+
+        <BatchTracker role={role} liveBatchId={BATCH.id} />
 
         <section className="mt-4" aria-labelledby="sensor-trends-heading">
           <div className="mb-3 flex items-end justify-between gap-3">
